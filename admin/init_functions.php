@@ -712,6 +712,14 @@ ALTER TABLE `records` ADD INDEX `records_domain_id_name` (`domain_id` ASC, `name
 MYSQLQUERY
 );
 
+			// ------------------------------------------------------------------------
+			// Delegation state for zones with a hosted parent.
+			// ------------------------------------------------------------------------
+			$dataChanges[53] = new DBChange(<<<MYSQLQUERY
+ALTER TABLE `domains` ADD COLUMN `delegationstate` varchar(255) DEFAULT 'unknown' AFTER `dnssecstate`;
+MYSQLQUERY
+);
+
 			return $dataChanges;
 		}
 	}

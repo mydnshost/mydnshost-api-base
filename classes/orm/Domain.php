@@ -16,6 +16,7 @@ class Domain extends DBObject {
 	                             'verificationstate' => 'unknown',
 	                             'verificationstatetime' => 0,
 	                             'dnssecstate' => 'unknown',
+	                             'delegationstate' => 'unknown',
 	                            ];
 	protected static $_key = 'id';
 	protected static $_table = 'domains';
@@ -199,6 +200,14 @@ class Domain extends DBObject {
 
 	public function getDnssecState() {
 		return $this->getData('dnssecstate');
+	}
+
+	public function setDelegationState($value) {
+		return $this->setData('delegationstate', $value);
+	}
+
+	public function getDelegationState() {
+		return $this->getData('delegationstate');
 	}
 
 	/**
@@ -433,6 +442,230 @@ class Domain extends DBObject {
 		return FALSE;
 	}
 
+	/**
+	 * Look for domains that we are the closest parent of.
+	 *
+	 * @return List of child domain objects.
+	 */
+	public function findChildren() {
+		$search = Domain::getSearch($this->getDB());
+		$search->where('domain', '%.' . $this->getDomainRaw(), 'LIKE');
+		$result = $search->find();
+
+		$children = [];
+		foreach (is_array($result) ? $result : [] as $child) {
+			if (!endsWith($child->getDomainRaw(), '.' . $this->getDomainRaw())) { continue; }
+
+			$parent = $child->findParent();
+			if ($parent !== FALSE && $parent->getID() == $this->getID()) {
+				$children[] = $child;
+			}
+		}
+
+		return $children;
+	}
+
+	/**
+	 * Get the records that a parent zone needs in order to delegate to us.
+	 *
+	 * @param $recordsInfo (Optional) Our RecordsInfo, as seen by a parent
+	 *                     zone cloning our apex (ie, expanded at depth 1).
+	 * @return Array of 'NS', 'DS' and 'glue' lists of records, each with
+	 *         'Name', 'Type', 'Address' and 'TTL'.
+	 */
+	public function getDelegationRecords($recordsInfo = null) {
+		if ($recordsInfo === null) {
+			$recordsInfo = $this->getRecordsInfo(false, false, 1)['records'];
+		}
+
+		$apex = $this->getDomain() . '.';
+		$result = ['NS' => [], 'DS' => [], 'glue' => []];
+
+		foreach ($recordsInfo->getByName($apex, ['NS']) as $ns) {
+			$result['NS'][] = ['Name' => $apex, 'Type' => 'NS', 'Address' => $ns['Address'], 'TTL' => $ns['TTL']];
+
+			// Nameservers within our own zone need glue in the parent.
+			$target = strtolower($ns['Address']);
+			if ($target == strtolower($apex) || endsWith($target, '.' . strtolower($apex))) {
+				foreach ($recordsInfo->getByName($ns['Address'], ['A', 'AAAA']) as $glue) {
+					$result['glue'][$ns['Address'] . ' ' . $glue['Type'] . ' ' . $glue['Address']] = ['Name' => $ns['Address'], 'Type' => $glue['Type'], 'Address' => $glue['Address'], 'TTL' => $glue['TTL']];
+				}
+			}
+		}
+		$result['glue'] = array_values($result['glue']);
+
+		$now = time();
+		foreach ($this->getZoneKeys(257) as $key) {
+			// Don't point the parent at keys that are no longer usable.
+			if (($key->getRevoke() > 0 && $key->getRevoke() <= $now) || ($key->getDelete() > 0 && $key->getDelete() <= $now)) { continue; }
+
+			foreach ($key->getKeyPublicRecords() as $rec) {
+				if ($rec->getType() != 'DS') { continue; }
+
+				// Only SHA-256 and SHA-384 digests, SHA-1 is deprecated.
+				$bits = explode(' ', $rec->getContent());
+				if (!isset($bits[2]) || !in_array($bits[2], ['2', '4'])) { continue; }
+
+				$result['DS'][] = ['Name' => $apex, 'Type' => 'DS', 'Address' => $rec->getContent(), 'TTL' => $this->getDefaultTTL()];
+			}
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Check how our closest hosted ancestor delegates to us.
+	 *
+	 * This only expands the parent's records at or below our name, rather
+	 * than the whole parent zone.
+	 *
+	 * @param $parent (Optional) Parent domain if already known.
+	 * @return null if we have no enabled hosted parent, else Array of:
+	 *         'parentDomain' => The parent Domain object.
+	 *         'parent' => Name of the parent domain.
+	 *         'parentAlias' => Is the parent an alias of another domain.
+	 *         'parentSigned' => Does the parent have a valid DNSSEC chain.
+	 *         'state' => 'ok', 'incomplete' or 'missing'.
+	 *         'ns' => 'ok', 'missing', 'mismatch' or 'not_applicable'.
+	 *         'ds' => 'ok', 'missing', 'mismatch' or 'not_applicable'.
+	 *         'glue' => 'ok', 'missing', 'mismatch' or 'not_applicable'.
+	 *         'managed' => Types cloned by RRCLONE records in the parent that
+	 *                      delegate to us, or FALSE if there are none.
+	 *         'managedRecords' => The RRCLONE records that delegate to us.
+	 *         'conflicts' => Any other records in the parent at or below our name.
+	 *         'expected' => Array of 'NS', 'DS' and 'glue' records the parent should have.
+	 */
+	public function getDelegationInfo($parent = null) {
+		if ($parent === null) { $parent = $this->findParent(); }
+		if ($parent === FALSE || $parent->isDisabled()) { return null; }
+
+		// Aliases get their records from the domain they are an alias of.
+		$parentRecordDomain = ($parent->getAliasOf() != null) ? $parent->getAliasDomain(true) : $parent;
+		$ourName = strtolower($this->getDomainRaw());
+		if ($parentRecordDomain != $parent) {
+			$ourName = preg_replace('#' . preg_quote(strtolower($parent->getDomainRaw()), '#') . '$#', strtolower($parentRecordDomain->getDomainRaw()), $ourName);
+		}
+
+		$search = Record::getSearch($this->getDB());
+		$search->where('domain_id', $parentRecordDomain->getID());
+		$search->whereOr([['name', $ourName], ['name', '%.' . $ourName, 'LIKE']]);
+		$parentRecords = $search->find();
+		if (!is_array($parentRecords)) { $parentRecords = []; }
+
+		$managed = [];
+		$managedRecords = [];
+		$conflicts = [];
+		$clones = [];
+		$actual = ['NS' => [], 'DS' => [], 'glue' => []];
+
+		$expected = $this->getDelegationRecords();
+		$glueNames = [];
+		foreach ($expected['glue'] as $r) { $glueNames[strtolower($r['Name'])] = true; }
+
+		$addActual = function($name, $type, $address) use (&$actual, $glueNames) {
+			$name = strtolower(rtrim($name, '.'));
+			$address = rtrim($address, '.');
+
+			if ($name == strtolower($this->getDomain()) && $type == 'NS') {
+				$actual['NS'][] = strtolower($address);
+			} else if ($name == strtolower($this->getDomain()) && $type == 'DS') {
+				$actual['DS'][] = strtoupper($address);
+			} else if (isset($glueNames[$name . '.']) && in_array($type, ['A', 'AAAA'])) {
+				$actual['glue'][] = $name . ' ' . $type . ' ' . strtolower($address);
+			}
+		};
+
+		foreach ($parentRecords as $record) {
+			$name = strtolower($record->getNameRaw());
+			if ($name != $ourName && !endsWith($name, '.' . $ourName)) { continue; }
+
+			if ($record->getType() == 'RRCLONE' && $name == $ourName && !$record->isDisabled()) {
+				$types = ['*'];
+				$target = $record->getContent();
+				if (preg_match('#^\(([A-Z,*]+)\) ([^\s]+)$#i', $target, $m)) {
+					$types = explode(',', strtoupper($m[1]));
+					$target = $m[2];
+				}
+
+				if (strtolower(do_idn_to_ascii(rtrim($target, '.'))) == $ourName) {
+					$managed = array_merge($managed, $types);
+					$managedRecords[] = $record;
+					$clones[] = $record;
+					continue;
+				}
+			}
+
+			$conflicts[] = $record;
+			if ($record->isDisabled()) { continue; }
+
+			if ($record->getType() == 'RRCLONE') {
+				$clones[] = $record;
+			} else {
+				$addActual($parent->fixRecordName($record, $parentRecordDomain), $record->getType(), $record->getContent());
+			}
+		}
+
+		if (!empty($clones)) {
+			// Clones of records within the parent need the rest of the
+			// parent's records to expand against.
+			$parentRecordsInfo = $parent->getRecordsInfo(false, true)['records'];
+			foreach (array_keys($parentRecordsInfo->get()['RRCLONE'] ?? []) as $rrname) {
+				$parentRecordsInfo->removeRecords($rrname, 'RRCLONE');
+			}
+
+			$rrCloneCache = [];
+			foreach ($clones as $record) {
+				[$name, $rows] = $parent->expandRRClone($record, $parentRecordDomain, $parentRecordsInfo, $rrCloneCache, 0);
+				foreach ($rows as $row) {
+					$addActual($row['Name'], $row['Type'], $row['Address']);
+				}
+			}
+		}
+
+		$wanted = ['NS' => [], 'DS' => [], 'glue' => []];
+		foreach ($expected['NS'] as $r) { $wanted['NS'][] = strtolower(rtrim($r['Address'], '.')); }
+		foreach ($expected['DS'] as $r) { $wanted['DS'][] = strtoupper($r['Address']); }
+		foreach ($expected['glue'] as $r) { $wanted['glue'][] = strtolower(rtrim($r['Name'], '.')) . ' ' . $r['Type'] . ' ' . strtolower($r['Address']); }
+
+		$compare = function($wanted, $actual) {
+			$wanted = array_unique($wanted);
+			$actual = array_unique($actual);
+			sort($wanted);
+			sort($actual);
+
+			if (empty($wanted)) { return 'not_applicable'; }
+			if (empty($actual)) { return 'missing'; }
+			return ($wanted == $actual) ? 'ok' : 'mismatch';
+		};
+
+		// DS records are only useful if the parent itself is validly signed.
+		$parentSigned = in_array($parent->getDnssecState(), ['signed', 'signed_extra_keys']);
+
+		$result = [];
+		$result['parentDomain'] = $parent;
+		$result['parent'] = $parent->getDomain();
+		$result['parentAlias'] = ($parentRecordDomain != $parent);
+		$result['parentSigned'] = $parentSigned;
+		$result['ns'] = $compare($wanted['NS'], $actual['NS']);
+		$result['ds'] = $parentSigned ? $compare($wanted['DS'], $actual['DS']) : 'not_applicable';
+		$result['glue'] = $compare($wanted['glue'], $actual['glue']);
+
+		if ($result['ns'] == 'missing') {
+			$result['state'] = 'missing';
+		} else if ($result['ns'] == 'ok' && in_array($result['ds'], ['ok', 'not_applicable']) && in_array($result['glue'], ['ok', 'not_applicable'])) {
+			$result['state'] = 'ok';
+		} else {
+			$result['state'] = 'incomplete';
+		}
+
+		$result['managed'] = empty($managedRecords) ? FALSE : array_values(array_unique($managed));
+		$result['managedRecords'] = $managedRecords;
+		$result['conflicts'] = $conflicts;
+		$result['expected'] = $expected;
+
+		return $result;
+	}
+
 	public function validate() {
 		$required = ['domain'];
 		foreach ($required as $r) {
@@ -489,6 +722,165 @@ class Domain extends DBObject {
 	}
 
 	/**
+	 * Find the zone that an RRCLONE record in this domain should clone from,
+	 * if that isn't this zone.
+	 *
+	 * @param $wantedRecord Name being cloned (with trailing .)
+	 * @param $depth How deep we are in RRCLONE expansion.
+	 * @return [Domain, RecordsInfo] of the zone to clone from, or [null, null]
+	 *         if there isn't one we are allowed to use.
+	 */
+	private function findRRCloneSource($wantedRecord, $depth) {
+		$sourceDom = Record::findDomainForRecord($this->getDB(), $wantedRecord);
+		if ($sourceDom == FALSE || $sourceDom->getID() == $this->getID()) {
+			return [null, null];
+		}
+
+		// Check if we have sufficient access.
+		$hasAccess = false;
+
+		if (!startsWith($wantedRecord, '$')) {
+			// DNS records are public, anyone could manually
+			// do this by enumerating all the RRTYPES for
+			// the requested record and setting them themselves
+			// and updating periodically.
+			//
+			// So no point not allowing it.
+			$hasAccess = true;
+		} else if (startsWith($wantedRecord, '$public-')) {
+			// We specifically allow $public-<thing> as
+			// an exception to the below.
+			$hasAccess = true;
+		} else {
+			// Dollar-Records are non-public, so check that
+			// the same people have write access to both
+			// domains.
+			$ourWriters = [];
+			$sourceWriters = [];
+
+			foreach ($this->_access as $id => $level) {
+				if (in_array($level, ['owner', 'admin', 'write'])) {
+					$ourWriters[] = $id;
+				}
+			}
+
+			foreach ($sourceDom->_access as $id => $level) {
+				if (in_array($level, ['owner', 'admin', 'write'])) {
+					$sourceWriters[] = $id;
+				}
+			}
+
+			sort($ourWriters);
+			sort($sourceWriters);
+
+			$hasAccess = ($ourWriters == $sourceWriters);
+		}
+
+		if (!$hasAccess) {
+			return [null, null];
+		}
+
+		// When cloning the apex of another zone (eg, delegating to it), also
+		// expand any RRCLONEs it has, so that a zone whose NS records are
+		// themselves an RRCLONE can still be delegated to.
+		//
+		// This is only done at the top level, as otherwise zones that clone
+		// each other would loop forever.
+		$isApex = (strtolower($wantedRecord) == strtolower($sourceDom->getDomain()) . '.');
+		$raw = !($isApex && $depth == 0);
+
+		// TODO: This feels inefficient.
+		return [$sourceDom, $sourceDom->getRecordsInfo(false, $raw, $depth + 1)['records']];
+	}
+
+	/**
+	 * Expand an RRCLONE record into the records it clones.
+	 *
+	 * @param $record RRCLONE record to expand.
+	 * @param $recordDomain Domain the record belongs to (us, or the domain we
+	 *                      are an alias of).
+	 * @param $records RecordsInfo of the non-RRCLONE records in this domain.
+	 * @param $rrCloneCache Cache of records from other zones, shared between
+	 *                      calls to save asking the DB for the same thing.
+	 * @param $depth How deep we are in RRCLONE expansion.
+	 * @return [$name, $rows] where $name is the name of the RRCLONE record and
+	 *         $rows is an array of records, each with 'Name', 'Type',
+	 *         'Address', 'TTL', 'Priority' and 'Comment'.
+	 */
+	private function expandRRClone($record, $recordDomain, $records, &$rrCloneCache, $depth) {
+		$name = $this->fixRecordName($record, $recordDomain);
+		$content = $this->fixRecordContent($record, $recordDomain);
+
+		$wantedRecord = explode(' ', $content);
+		$wantedRecord = $wantedRecord[count($wantedRecord) - 1];
+
+		$importTypes = [];
+		if (preg_match('#^\(([A-Z,*]+)\) ([^\s]+)$#i', $content, $m)) {
+			$importTypes = explode(',', strtoupper($m[1]));
+		}
+
+		$sourceRecords = $records->getByName($wantedRecord);
+		$sourceDom = null;
+		$sourceRecordsInfo = null;
+
+		// If the record doesn't exist in this domain, check other domains.
+		// A domain hosted below us also wins over our own records, as anything
+		// we have there is hidden by the zone cut.
+		if (empty($sourceRecords) || endsWith(strtolower($wantedRecord), '.' . strtolower($this->getDomain()) . '.')) {
+			if (!isset($rrCloneCache[$wantedRecord])) {
+				$rrCloneCache[$wantedRecord] = $this->findRRCloneSource($wantedRecord, $depth);
+			}
+
+			if ($rrCloneCache[$wantedRecord][0] instanceof Domain) {
+				[$sourceDom, $sourceRecordsInfo] = $rrCloneCache[$wantedRecord];
+				$sourceRecords = $sourceRecordsInfo->getByName($wantedRecord);
+			}
+		}
+
+		// Remember this so that we can trigger updates in future.
+		$sourceID = ($sourceDom instanceof Domain) ? $sourceDom->getID() : null;
+		if ($record->getRemoteDomainID() != $sourceID) {
+			$record->setRemoteDomainID($sourceID)->save();
+		}
+
+		$cloned = [];
+		foreach ($sourceRecords as $sourceRecord) {
+			if (empty($importTypes) || in_array($sourceRecord['Type'], $importTypes) || in_array('*', $importTypes)) {
+				if ($sourceRecord['Type'] == 'RRCLONE') { continue; }
+
+				$cloned[] = $sourceRecord;
+			}
+		}
+
+		// Cloning the apex of another zone onto the same name is a delegation
+		// to it, so also include its DS records (only if specifically asked
+		// for) and any glue its NS records need.
+		if ($sourceDom instanceof Domain && strtolower($name) == strtolower($wantedRecord) && strtolower($wantedRecord) == strtolower($sourceDom->getDomain()) . '.') {
+			$delegation = $sourceDom->getDelegationRecords($sourceRecordsInfo);
+
+			if (in_array('DS', $importTypes)) {
+				$cloned = array_merge($cloned, $delegation['DS']);
+			}
+			if (empty($importTypes) || in_array('NS', $importTypes) || in_array('*', $importTypes)) {
+				$cloned = array_merge($cloned, $delegation['glue']);
+			}
+		}
+
+		$rows = [];
+		foreach ($cloned as $sourceRecord) {
+			$rows[] = ['Name' => ($sourceRecord['Name'] == $wantedRecord) ? $name : $sourceRecord['Name'],
+			           'Type' => $sourceRecord['Type'],
+			           'Address' => $sourceRecord['Address'],
+			           'TTL' => $record->getTTL() >= 1 ? $record->getTTL() : $sourceRecord['TTL'],
+			           'Priority' => isset($sourceRecord['Priority']) ? $sourceRecord['Priority'] : null,
+			           'Comment' => isset($sourceRecord['Comment']) ? $sourceRecord['Comment'] : null,
+			          ];
+		}
+
+		return [$name, $rows];
+	}
+
+	/**
 	 * Get RecordsInfo for this domain.
 	 * This will return an array that can be passed into ZoneFileHandlers.
 	 *
@@ -496,12 +888,14 @@ class Domain extends DBObject {
 	 *                            be expanded into an array rather than a RecordsInfo object?
 	 * @param  $raw (Default: False) Should we return special records (RRCLONE)
 	 *              as-is rather than expanding them to real records?
+	 * @param  $depth (Default: 0) How deep we are in RRCLONE expansion. Only
+	 *                the top level will expand RRCLONEs in other zones.
 	 * @return Array of ['soa' => <soa array>,
 	 *                   'records' => <RecordsInfo|Records Array>,
 	 *                   'hasNS' => <boolean>,
 	 *                   'rrcloneHashes' => <array of RRCLONE record id => hash of expanded records>];
 	 */
-	public function getRecordsInfo($expandRecordsInfo = false, $raw = false) {
+	public function getRecordsInfo($expandRecordsInfo = false, $raw = false, $depth = 0) {
 		$recordDomain = ($this->getAliasOf() != null) ? $this->getAliasDomain(true) : $this;
 
 		$soa = $recordDomain->getSOARecord()->parseSOA();
@@ -551,100 +945,17 @@ class Domain extends DBObject {
 			$clonedRecordsInfo = new RecordsInfo();
 
 			foreach ($cloneRecords as $record) {
-				$name = $this->fixRecordName($record, $recordDomain);
-				$content = $this->fixRecordContent($record, $recordDomain);
-
-				$wantedRecord = explode(' ', $content);
-				$wantedRecord = $wantedRecord[count($wantedRecord) - 1];
-
-				$importTypes = [];
-				if (preg_match('#^\(([A-Z,*]+)\) ([^\s]+)$#i', $content, $m)) {
-					$importTypes = explode(',', strtoupper($m[1]));
-				}
-
-				$sourceRecords = $records->getByName($wantedRecord);
-
-				if (empty($sourceRecords)) {
-
-					if (!isset($rrCloneCache[$wantedRecord])) {
-						$rrCloneCache[$wantedRecord] = [null, []];
-
-						// Record doesn't exist in this domain, so check other
-						// domains.
-						$sourceDom = Record::findDomainForRecord($this->getDB(), $wantedRecord);
-						if ($sourceDom != FALSE && $sourceDom->getID() != $this->getID()) {
-							// Check if we have sufficient access.
-							$hasAccess = false;
-
-							if (!startsWith($wantedRecord, '$')) {
-								// DNS records are public, anyone could manually
-								// do this by enumerating all the RRTYPES for
-								// the requested record and setting them themselves
-								// and updating periodically.
-								//
-								// So no point not allowing it.
-								$hasAccess = true;
-							} else if (startsWith($wantedRecord, '$public-')) {
-								// We specifically allow $public-<thing> as
-								// an exception to the below.
-								$hasAccess = true;
-							} else {
-								// Dollar-Records are non-public, so check that
-								// the same people have write access to both
-								// domains.
-								$ourWriters = [];
-								$sourceWriters = [];
-
-								foreach ($this->_access as $id => $level) {
-									if (in_array($level, ['owner', 'admin', 'write'])) {
-										$ourWriters[] = $id;
-									}
-								}
-
-								foreach ($sourceDom->_access as $id => $level) {
-									if (in_array($level, ['owner', 'admin', 'write'])) {
-										$sourceWriters[] = $id;
-									}
-								}
-
-								sort($ourWriters);
-								sort($sourceWriters);
-
-								$hasAccess = ($ourWriters == $sourceWriters);
-							}
-
-							if ($hasAccess) {
-								// TODO: This feels inefficient.
-								$sourceRecordsInfo = $sourceDom->getRecordsInfo(false, true)['records'];
-								$rrCloneCache[$wantedRecord] = [$sourceDom, $sourceRecordsInfo->getByName($wantedRecord)];
-							}
-						}
-					}
-
-					[$sourceDom, $sourceRecords] = $rrCloneCache[$wantedRecord];
-					// Remember this so that we can trigger updates in future.
-					$sourceID = ($sourceDom instanceof Domain) ? $sourceDom->getID() : null;
-					if ($record->getRemoteDomainID() != $sourceID) {
-						$record->setRemoteDomainID($sourceID)->save();
-					}
-				}
+				[$name, $cloned] = $this->expandRRClone($record, $recordDomain, $records, $rrCloneCache, $depth);
 
 				$validRecordCount = 0;
 				$hashParts = [];
 
-				foreach ($sourceRecords as $sourceRecord) {
-					if (empty($importTypes) || in_array($sourceRecord['Type'], $importTypes) || in_array('*', $importTypes)) {
-						if ($sourceRecord['Type'] == 'RRCLONE') { continue; }
+				foreach ($cloned as $sourceRecord) {
+					$clonedRecordsInfo->addRecord($sourceRecord['Name'], $sourceRecord['Type'], $sourceRecord['Address'], $sourceRecord['TTL'], $sourceRecord['Priority'], $sourceRecord['Comment']);
+					$hasNS = $hasNS || ($sourceRecord['Type'] == "NS" && $record->getName() == $recordDomain->getDomain());
+					$validRecordCount++;
 
-						$ttl = $record->getTTL() >= 1 ? $record->getTTL() : $sourceRecord['TTL'];
-						$priority = isset($sourceRecord['Priority']) ? $sourceRecord['Priority'] : null;
-						$comment = isset($sourceRecord['Comment']) ? $sourceRecord['Comment'] : null;
-						$clonedRecordsInfo->addRecord($name, $sourceRecord['Type'], $sourceRecord['Address'], $ttl, $priority, $comment);
-						$hasNS = $hasNS || ($sourceRecord['Type'] == "NS" && $record->getName() == $recordDomain->getDomain());
-						$validRecordCount++;
-
-						$hashParts[] = $sourceRecord['Type'] . '|' . $sourceRecord['Address'] . '|' . $ttl . '|' . ($priority ?? '');
-					}
+					$hashParts[] = ($sourceRecord['Name'] == $name ? '' : $sourceRecord['Name'] . '|') . $sourceRecord['Type'] . '|' . $sourceRecord['Address'] . '|' . $sourceRecord['TTL'] . '|' . ($sourceRecord['Priority'] ?? '');
 				}
 
 				// Compute hash of expanded RRCLONE records for cascade optimization
