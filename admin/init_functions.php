@@ -704,6 +704,14 @@ ALTER TABLE `jobs` ADD INDEX `jobstatecreated` (`state` ASC, `created` ASC);
 MYSQLQUERY
 );
 
+			// ------------------------------------------------------------------------
+			// Index for looking up records by name within a domain.
+			// ------------------------------------------------------------------------
+			$dataChanges[52] = new DBChange(<<<MYSQLQUERY
+ALTER TABLE `records` ADD INDEX `records_domain_id_name` (`domain_id` ASC, `name` ASC);
+MYSQLQUERY
+);
+
 			return $dataChanges;
 		}
 	}
