@@ -264,6 +264,23 @@ class Record extends DBObject {
 	}
 
 	public function validate() {
+		$this->validateContent();
+
+		$domain = $this->getDomainID() !== NULL ? Domain::load($this->getDB(), $this->getDomainID()) : FALSE;
+		if ($domain !== FALSE) {
+			$this->validateAgainstDomain($domain);
+		}
+
+		return TRUE;
+	}
+
+	/**
+	 * Validate this record on its own, without checking it against the other
+	 * records in its domain.
+	 *
+	 * @return TRUE if valid, otherwise throws ValidationFailed.
+	 */
+	public function validateContent() {
 		$type = $this->getType();
 		$content = trim($this->getContent());
 
@@ -473,60 +490,146 @@ class Record extends DBObject {
 			}
 		}
 
-		$domain = $this->getDomainID() !== NULL ? Domain::load($this->getDB(), $this->getDomainID()) : FALSE;
-		if ($domain !== FALSE) {
-			$nameFilter = $this->getName();
-			$nameFilter = preg_replace('#\.?' . preg_quote($domain->getDomain(), '#') . '$#', '', $nameFilter);
+		return TRUE;
+	}
 
-			if ($this->getType() == 'CNAME') {
-				if ($nameFilter == '') {
-					throw new ValidationFailed('Can\'t have CNAME at domain root: ' . $this->getName());
-				}
+	/**
+	 * Validate this record against the other records already in its domain.
+	 *
+	 * @param $domain Domain to check against.
+	 * @return TRUE if valid, otherwise throws ValidationFailed.
+	 */
+	public function validateAgainstDomain($domain) {
+		$nameFilter = $this->getName();
+		$nameFilter = preg_replace('#\.?' . preg_quote($domain->getDomain(), '#') . '$#', '', $nameFilter);
 
-				// Look for any other records with the same name as us, and fail
-				// if they exist.
-				foreach ($domain->getRecords($nameFilter) as $r) {
-					if ($r->isDisabled() || $this->isDisabled()) { continue; }
-
-					if ($r->getID() != $this->getID()) {
-						throw new ValidationFailed('Can\'t have CNAME and other records: ' . $this->getName());
-					}
-				}
-			} else {
-				foreach ($domain->getRecords($nameFilter, 'CNAME') as $r) {
-					if ($r->isDisabled() || $this->isDisabled() || $r->getID() == $this->getID()) { continue; }
-
-					throw new ValidationFailed('There already exists a CNAME for this record: ' . $nameFilter);
-				}
+		if ($this->getType() == 'CNAME') {
+			if ($nameFilter == '') {
+				throw new ValidationFailed('Can\'t have CNAME at domain root: ' . $this->getName());
 			}
 
-			// TODO: Until this can check for pending records, it's not a useful check.
-			if (false && $this->getType() == 'RRCLONE') {
-				// Check that the content we want exists.
-				$contentFilter = explode(' ', $this->getContent());
-				$contentFilter = $contentFilter[count($contentFilter) - 1];
-				$contentFilter = preg_replace('#\.?' . preg_quote($domain->getDomain(), '#') . '$#', '', $contentFilter);
+			// Look for any other records with the same name as us, and fail
+			// if they exist.
+			foreach ($domain->getRecords($nameFilter) as $r) {
+				if ($r->isDisabled() || $this->isDisabled()) { continue; }
 
-				$exists = false;
-				// Check known records.
-				// TODO: This doesn't check pending records when adding new
-				//       records to a domain
-				foreach ($domain->getRecords($contentFilter) as $r) {
-					if ($r->isDisabled() || $this->isDisabled() || $r->getID() == $this->getID()) { continue; }
-
-					// TODO: Allow RRCLONE to reference other RRCLONE records eventually.
-					if ($r->getType() == 'RRCLONE') { continue; }
-
-					// TODO: This doesn't care if the imported types will
-					//       actually import anything.
-					$exists = true;
-					break;
-				}
-
-				if (!$exists) {
-					throw new ValidationFailed('Valid content record for RRCLONE does not exist: ' . $contentFilter);
+				if ($r->getID() != $this->getID()) {
+					throw new ValidationFailed('Can\'t have CNAME and other records: ' . $this->getName());
 				}
 			}
+		} else {
+			foreach ($domain->getRecords($nameFilter, 'CNAME') as $r) {
+				if ($r->isDisabled() || $this->isDisabled() || $r->getID() == $this->getID()) { continue; }
+
+				throw new ValidationFailed('There already exists a CNAME for this record: ' . $nameFilter);
+			}
+		}
+
+		// TODO: Until this can check for pending records, it's not a useful check.
+		if (false && $this->getType() == 'RRCLONE') {
+			// Check that the content we want exists.
+			$contentFilter = explode(' ', $this->getContent());
+			$contentFilter = $contentFilter[count($contentFilter) - 1];
+			$contentFilter = preg_replace('#\.?' . preg_quote($domain->getDomain(), '#') . '$#', '', $contentFilter);
+
+			$exists = false;
+			// Check known records.
+			// TODO: This doesn't check pending records when adding new
+			//       records to a domain
+			foreach ($domain->getRecords($contentFilter) as $r) {
+				if ($r->isDisabled() || $this->isDisabled() || $r->getID() == $this->getID()) { continue; }
+
+				// TODO: Allow RRCLONE to reference other RRCLONE records eventually.
+				if ($r->getType() == 'RRCLONE') { continue; }
+
+				// TODO: This doesn't care if the imported types will
+				//       actually import anything.
+				$exists = true;
+				break;
+			}
+
+			if (!$exists) {
+				throw new ValidationFailed('Valid content record for RRCLONE does not exist: ' . $contentFilter);
+			}
+		}
+
+		return TRUE;
+	}
+
+	/**
+	 * Validate a complete set of records for a domain against each other,
+	 * without touching the database.
+	 *
+	 * This is the equivalent of validateAgainstDomain() for when the given
+	 * records will be the only records in the domain (eg after an import).
+	 *
+	 * @param $domain Domain the records belong to.
+	 * @param $records Array of Record objects.
+	 * @return TRUE if valid, otherwise throws ValidationFailed.
+	 */
+	public static function validateRecordSet($domain, $records) {
+		$domainName = strtolower($domain->getDomain());
+
+		$byName = [];
+		foreach ($records as $r) {
+			if ($r->isDisabled()) { continue; }
+			$byName[strtolower($r->getName())][] = $r;
+		}
+
+		foreach ($byName as $name => $nameRecords) {
+			foreach ($nameRecords as $r) {
+				if ($r->getType() != 'CNAME') { continue; }
+
+				if ($name == $domainName) {
+					throw new ValidationFailed('Can\'t have CNAME at domain root: ' . $r->getName());
+				} else if (count($nameRecords) > 1) {
+					throw new ValidationFailed('Can\'t have CNAME and other records: ' . $r->getName());
+				}
+			}
+		}
+
+		return TRUE;
+	}
+
+	/**
+	 * Insert new records into the database.
+	 *
+	 * Unlike save() this does not validate the records, so the caller must
+	 * have already done so. It reuses a single prepared statement, which is
+	 * much faster than save() when inserting lots of records.
+	 *
+	 * @param $db Database to insert into.
+	 * @param $records Array of new Record objects.
+	 * @return TRUE if all records were inserted, otherwise throws ValidationFailed.
+	 */
+	public static function insertAll($db, $records) {
+		$fields = array_diff(array_keys(static::$_fields), [static::$_key]);
+		$query = sprintf('INSERT INTO `%s` (%s) VALUES (%s)', static::$_table,
+		                 implode(', ', array_map(fn($f) => '`' . $f . '`', $fields)),
+		                 implode(', ', array_map(fn($f) => ':' . $f, $fields)));
+		$statement = $db->getPDO()->prepare($query);
+
+		foreach ($records as $r) {
+			$r->preSave();
+
+			$params = [];
+			foreach ($fields as $key) {
+				$params[':' . $key] = $r->getData($key);
+				if (is_bool($params[':' . $key])) { $params[':' . $key] = $params[':' . $key] ? 'true' : 'false'; }
+			}
+
+			try {
+				$result = $statement->execute($params);
+			} catch (PDOException $ex) {
+				$result = FALSE;
+			}
+
+			if (!$result) {
+				throw new ValidationFailed('Error saving record: ' . $r->getName() . ' ' . $r->getType() . ' (' . ($statement->errorInfo()[2] ?? 'Unknown error') . ')');
+			}
+
+			$r->setData(static::$_key, $db->getPDO()->lastInsertId());
+			$r->setChanged(false);
 		}
 
 		return TRUE;
