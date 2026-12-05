@@ -105,16 +105,38 @@
 		 *                 publishing (eg to declare things).
 		 */
 		public function publish($msg, $exchange, $routingKey, $prepare = null) {
-			$this->withChannel(function ($channel) use ($msg, $exchange, $routingKey, $prepare) {
+			$this->publishBatch([[$msg, $routingKey]], $exchange, $prepare);
+		}
+
+		/**
+		 * Publish several messages, then wait for the broker to confirm all of
+		 * them.
+		 *
+		 * This is much faster than calling publish() for each message, as we
+		 * only wait for confirms once. If the connection dies part way through
+		 * then the whole batch is retried, so some messages may be delivered
+		 * twice.
+		 *
+		 * @param $messages Array of [$msg, $routingKey] pairs, where $msg is as
+		 *                  for publish().
+		 * @param $exchange Exchange to publish to.
+		 * @param $prepare Optional function to call with the channel before
+		 *                 publishing (eg to declare things).
+		 */
+		public function publishBatch($messages, $exchange, $prepare = null) {
+			$this->withChannel(function ($channel) use ($messages, $exchange, $prepare) {
 				if ($prepare !== null) { $prepare($channel); }
-				$message = is_callable($msg) ? $msg($channel) : $msg;
 
 				$this->nacked = false;
-				$channel->basic_publish($message, $exchange, $routingKey);
+				foreach ($messages as [$msg, $routingKey]) {
+					$message = is_callable($msg) ? $msg($channel) : $msg;
+					$channel->basic_publish($message, $exchange, $routingKey);
+				}
 				$channel->wait_for_pending_acks(self::CONFIRM_TIMEOUT);
 
 				if ($this->nacked) {
-					throw new Exception('Message to ' . $exchange . '/' . $routingKey . ' was rejected by RabbitMQ.');
+					$routingKeys = array_unique(array_map(fn($m) => $m[1], $messages));
+					throw new Exception('Message to ' . $exchange . '/' . implode(',', $routingKeys) . ' was rejected by RabbitMQ.');
 				}
 			});
 		}

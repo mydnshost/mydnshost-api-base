@@ -13,6 +13,10 @@
 		const QUEUE_MAX_AGE = 86400;
 		const QUEUE_MAX_LENGTH = 100000;
 
+		// How many events to publish before waiting for the broker to confirm
+		// them in publishAll().
+		const PUBLISH_BATCH_SIZE = 1000;
+
 		private $subscribers = [];
 		private $actor = null;
 
@@ -54,22 +58,47 @@
 		 * @param $args Event Arguments
 		 */
 		public function publish($event, $args) {
-			$event = strtolower($event);
+			return $this->publishAll([[$event, $args]]);
+		}
 
-			try {
-				$payload = ['event' => $event, 'args' => $args];
-				if ($this->actor !== null) {
-					$payload['actor'] = $this->actor;
+		/**
+		 * Publish several events to the bus.
+		 *
+		 * This is much faster than calling publish() for each event, as we
+		 * only wait for the broker to confirm each batch of events.
+		 *
+		 * @param $events Array of [$event, $args] pairs.
+		 * @return True if all events were published.
+		 */
+		public function publishAll($events) {
+			$result = true;
+
+			foreach (array_chunk($events, self::PUBLISH_BATCH_SIZE) as $batch) {
+				$names = [];
+				$messages = [];
+				foreach ($batch as [$event, $args]) {
+					$event = strtolower($event);
+					$names[] = $event;
+
+					$payload = ['event' => $event, 'args' => $args];
+					if ($this->actor !== null) {
+						$payload['actor'] = $this->actor;
+					}
+					$msg = new AMQPMessage(json_encode($payload), ['delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT]);
+					$messages[] = [$msg, 'event.' . $event];
 				}
-				$msg = new AMQPMessage(json_encode($payload), ['delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT]);
-				RabbitMQ::get()->publish($msg, 'events', 'event.' . $event, function ($channel) {
-					$this->declareExchange($channel);
-				});
-				return true;
-			} catch (Exception $ex) {
-				error_log('Failed to publish event ' . $event . ': ' . $ex->getMessage());
-				return false;
+
+				try {
+					RabbitMQ::get()->publishBatch($messages, 'events', function ($channel) {
+						$this->declareExchange($channel);
+					});
+				} catch (Exception $ex) {
+					error_log('Failed to publish event ' . implode(', ', array_unique($names)) . ': ' . $ex->getMessage());
+					$result = false;
+				}
 			}
+
+			return $result;
 		}
 
 		/**
