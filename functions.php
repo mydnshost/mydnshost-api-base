@@ -261,6 +261,11 @@
 		return $config['defaultRecords'];
 	}
 
+	function getSystemMaxZoneTTL() {
+		global $config;
+		return intval($config['hooks']['bind']['maxZoneTTL']);
+	}
+
 	function getJWTSecret() {
 		global $config;
 		return $config['jwtsecret'];

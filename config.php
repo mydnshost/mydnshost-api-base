@@ -129,6 +129,10 @@
 	// Default SOA
 	$config['defaultSOA'] = ['primaryNS' => 'ns1.example.com.'];
 
+	// Highest TTL bind will load in a signed zone. Must match max-zone-ttl in the
+	// bind image's dnssec-policy, zone files are written with TTLs clamped to it.
+	$config['hooks']['bind']['maxZoneTTL'] = 345600;
+
 	// Influx DB
 	$config['influx']['host'] = getEnvOrDefault('INFLUX_HOST', 'localhost');
 	$config['influx']['port'] = getEnvOrDefault('INFLUX_PORT', '8086');
