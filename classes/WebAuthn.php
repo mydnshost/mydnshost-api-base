@@ -353,7 +353,9 @@ class WebAuthn {
 		         'requireUV' => (bool)$requireUV,
 		        ];
 
-		self::getRedis()->setex('webauthn:challenge:' . $challengeId, self::CHALLENGE_TTL, json_encode($data));
+		if (!self::getRedis()->setex('webauthn:challenge:' . $challengeId, self::CHALLENGE_TTL, json_encode($data))) {
+			throw new Exception('Unable to store challenge.');
+		}
 
 		$options = self::optionsToArray(self::getRequestOptions($challenge, $requireUV, $credentials));
 		$options['challengeId'] = $challengeId;
