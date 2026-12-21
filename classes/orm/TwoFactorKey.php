@@ -305,14 +305,14 @@ class TwoFactorKey extends DBObject {
 
 	/**
 	 * Verify the response to navigator.credentials.create() for a WebAuthn
-	 * key that has not yet been verified, and store the new credential.
-	 *
-	 * This does not activate or save the key.
+	 * key that has not yet been verified, and if it is valid then store the
+	 * new credential and activate the key.
 	 *
 	 * @param $user User that owns this key.
 	 * @param $response Response from the client (PublicKeyCredential as an
 	 *                  array, as given by toJSON())
-	 * @throws Throwable if the response is not valid.
+	 * @throws Throwable if the response is not valid, or the key could not
+	 *                   be activated.
 	 */
 	public function verifyWebAuthnRegistration($user, $response) {
 		if ($this->isExpiredWebAuthnRegistration()) { throw new Exception('Registration has expired.'); }
@@ -337,8 +337,45 @@ class TwoFactorKey extends DBObject {
 			if ($key->isWebAuthn()) { throw new Exception('Credential has already been registered.'); }
 		}
 
+		// Only activate if we are still waiting on the challenge that was
+		// just answered, so that if something else has verified or removed
+		// us in the meantime then we don't undo it.
+		$internalData = json_encode(WebAuthn::credentialToArray($credential));
+		$now = time();
+
+		$query = 'UPDATE `twofactorkeys` SET `key` = :key, `internaldata` = :internaldata, `active` = \'true\', `lastused` = :lastused WHERE `id` = :id AND `active` = \'false\' AND `key` = :challenge AND `created` >= :created';
+		try {
+			$statement = $this->getDB()->getPDO()->prepare($query);
+			$activated = $statement->execute([':key' => $hash, ':internaldata' => $internalData, ':lastused' => $now, ':id' => $this->getID(), ':challenge' => $this->getKey(), ':created' => $now - WebAuthn::CHALLENGE_TTL]) && $statement->rowCount() == 1;
+		} catch (PDOException $ex) {
+			$activated = FALSE;
+		}
+		if (!$activated) { throw new Exception('Registration is no longer waiting to be verified.'); }
+
 		$this->setData('key', $hash);
-		$this->setInternalData(json_encode(WebAuthn::credentialToArray($credential)));
+		$this->setInternalData($internalData);
+		$this->setActive(true);
+		$this->setLastUsed($now);
+		$this->setChanged(false);
+	}
+
+	/**
+	 * Delete this key, but only if it has still not been verified.
+	 *
+	 * This is for tidying up after keys that look to have been abandoned,
+	 * without removing one that gets verified while we are doing it.
+	 *
+	 * @return TRUE if we deleted the key, FALSE if it has been verified or
+	 *         was already gone.
+	 */
+	public function deleteIfPending() {
+		$query = 'DELETE FROM `twofactorkeys` WHERE `id` = :id AND `active` = \'false\'';
+		try {
+			$statement = $this->getDB()->getPDO()->prepare($query);
+			return $statement->execute([':id' => $this->getID()]) && $statement->rowCount() == 1;
+		} catch (PDOException $ex) {
+			return FALSE;
+		}
 	}
 
 	/**
