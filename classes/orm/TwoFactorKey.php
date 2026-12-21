@@ -339,11 +339,18 @@ class TwoFactorKey extends DBObject {
 	 *                  array, as given by toJSON())
 	 * @param $challenge Challenge that was given to the client (base64url)
 	 * @param $requireUV Do we require the user to have been verified?
+	 * @param $unknownUser Is this response how we are finding out who the
+	 *                     user is? If so it must say who it is for, rather
+	 *                     than us just checking that it's from a key that
+	 *                     belongs to the user we expected.
 	 * @throws Throwable if the response is not valid.
 	 */
-	public function verifyWebAuthnAssertion($response, $challenge, $requireUV) {
+	public function verifyWebAuthnAssertion($response, $challenge, $requireUV, $unknownUser = false) {
 		$options = WebAuthn::getRequestOptions($challenge, $requireUV);
-		$credential = WebAuthn::verifyAssertion($this->getWebAuthnCredential(), $options, $response, (string)$this->getUserID());
+		$credential = $this->getWebAuthnCredential();
+		if ($credential->userHandle !== (string)$this->getUserID()) { throw new Exception('Credential is for a different user.'); }
+
+		$credential = WebAuthn::verifyAssertion($credential, $options, $response, $unknownUser ? NULL : (string)$this->getUserID());
 
 		$this->setInternalData(json_encode(WebAuthn::credentialToArray($credential)));
 		$this->setLastUsed(time());

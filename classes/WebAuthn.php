@@ -327,7 +327,8 @@ class WebAuthn {
 	 *
 	 * @param $purpose What is this challenge for? A challenge can only be
 	 *                 used for the purpose it was created for.
-	 * @param $user User that this challenge is for.
+	 * @param $user User that this challenge is for, or FALSE if we don't
+	 *              know who they are yet and want a passkey to tell us.
 	 * @param $keys Array of TwoFactorKey that can be used to answer this.
 	 * @param $requireUV Do we require user verification?
 	 * @return Array of options to pass to navigator.credentials.get(), with
@@ -347,7 +348,7 @@ class WebAuthn {
 
 		$data = ['challenge' => $challenge,
 		         'purpose' => $purpose,
-		         'userId' => $user->getID(),
+		         'userId' => ($user !== FALSE) ? $user->getID() : NULL,
 		         'allowedKeyIds' => $keyIds,
 		         'requireUV' => (bool)$requireUV,
 		        ];
@@ -409,6 +410,46 @@ class WebAuthn {
 
 				$key->verifyWebAuthnAssertion($response['credential'], $challenge['challenge'], $challenge['requireUV']);
 				return $key;
+			}
+		} catch (Throwable $ex) {
+			// Anything going wrong means the response isn't valid.
+			error_log('WebAuthn response rejected: ' . $ex->getMessage());
+		}
+
+		return FALSE;
+	}
+
+	/**
+	 * Check the response to a challenge created by createChallenge for an
+	 * unknown user, and find out who they are.
+	 *
+	 * Only passkeys can be used for this, and they must verify the user as
+	 * there is nothing else to say that this is them.
+	 *
+	 * @param $db Database to look for keys in.
+	 * @param $purpose Purpose the challenge must have been created for.
+	 * @param $response Array containing the `challengeId` and the
+	 *                  `credential` returned by navigator.credentials.get()
+	 * @return Array of [TwoFactorKey that was used, User it belongs to] if
+	 *         the response was valid, else FALSE.
+	 */
+	public static function checkUnknownUserChallengeResponse($db, $purpose, $response) {
+		if (!is_array($response) || !isset($response['challengeId']) || !isset($response['credential']) || !is_array($response['credential'])) { return FALSE; }
+		if (!isset($response['credential']['id']) || !is_string($response['credential']['id'])) { return FALSE; }
+
+		try {
+			$challenge = self::consumeChallenge($response['challengeId'], $purpose);
+			if ($challenge === FALSE || $challenge['userId'] !== NULL) { return FALSE; }
+
+			$hash = self::hashCredentialId(self::base64UrlDecode($response['credential']['id']));
+			$keys = TwoFactorKey::getSearch($db)->where('key', $hash)->where('type', 'passkey')->where('active', 'true')->find();
+
+			foreach ($keys ?: [] as $key) {
+				$user = User::load($db, $key->getUserID());
+				if ($user === FALSE || !$key->isUsableKey($user)) { continue; }
+
+				$key->verifyWebAuthnAssertion($response['credential'], $challenge['challenge'], true, true);
+				return [$key, $user];
 			}
 		} catch (Throwable $ex) {
 			// Anything going wrong means the response isn't valid.
