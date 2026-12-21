@@ -155,6 +155,8 @@ class TwoFactorKey extends DBObject {
 		if (isset($keyTypes[$this->getType()])) {
 			return $keyTypes[$this->getType()];
 		}
+
+		return [];
 	}
 
 	public function setType($value) {
@@ -405,9 +407,10 @@ class TwoFactorKey extends DBObject {
 			$usable = false;
 		}
 
-		if ($this->isWebAuthn() && !WebAuthn::isAvailable()) {
-			$usable = false;
-		}
+		// WebAuthn keys always count, even if our config is broken and we
+		// can't currently validate them. Unlike the above, nothing that we
+		// don't control can take them away, so that is an error to be fixed
+		// and not a reason to let someone in without one.
 
 		if ($usable && $user !== FALSE) {
 			// Can we use this type of key.
