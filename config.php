@@ -60,6 +60,17 @@
 	$config['sitename'] = getEnvOrDefault('SITE_NAME', 'MyDNSHost');
 	$config['siteurl'] = getEnvOrDefault('SITE_URL', 'https://mydnshost.co.uk/');
 
+	// Configuration for WebAuthn (security keys and passkeys)
+	//
+	// Browsers only ever talk to the frontend, so the RP ID must be the host
+	// of the frontend (or a parent of it) and the origins are the frontend's
+	// origins (comma-separated), not the API's. These default to SITE_URL.
+	//
+	// Also requires redis.
+	$config['twofactor']['webauthn']['rpid'] = getEnvOrDefault('WEBAUTHN_RP_ID', parse_url($config['siteurl'], PHP_URL_HOST));
+	$config['twofactor']['webauthn']['rpname'] = getEnvOrDefault('WEBAUTHN_RP_NAME', $config['sitename']);
+	$config['twofactor']['webauthn']['origins'] = array_filter(array_map('trim', explode(',', getEnvOrDefault('WEBAUTHN_ORIGINS', preg_replace('#^([a-z]+://[^/]+).*$#i', '$1', $config['siteurl'])))));
+
 	// Template details (used by emails)
 	$config['templates']['dir'] = getEnvOrDefault('TEMPLATE_DIR', __DIR__ . '/templates');
 	$config['templates']['theme'] = getEnvOrDefault('TEMPLATE_THEME', 'default');

@@ -49,6 +49,14 @@ class TwoFactorKey extends DBObject {
 					throw new TwoFactorKeyAutoValueException($type . ' does not use auto-generated keys.');
 					break;
 
+				case "webauthn":
+				case "passkey":
+					// Until the key is verified, this is the challenge that
+					// the new credential needs to sign. After that, it is
+					// the hash of the credential ID.
+					$value = WebAuthn::generateChallenge();
+					break;
+
 				default:
 					throw new Exception('Unknown key type: ' . $type);
 			}
@@ -158,6 +166,12 @@ class TwoFactorKey extends DBObject {
 				$this->setPush(true);
 				break;
 
+			case "webauthn":
+			case "passkey":
+				$this->setPush(false);
+				$this->setCode(false);
+				break;
+
 			default:
 				$this->setPush(false);
 				break;
@@ -242,8 +256,107 @@ class TwoFactorKey extends DBObject {
 		return $this->getData('internaldata');
 	}
 
+	public function isWebAuthn() {
+		return in_array($this->getType(), ['webauthn', 'passkey']);
+	}
+
+	/**
+	 * Is this a WebAuthn key that was never verified, and no longer can be
+	 * because the challenge has expired?
+	 *
+	 * @return True if this key is of no further use.
+	 */
+	public function isExpiredWebAuthnRegistration() {
+		return $this->isWebAuthn() && !$this->isActive() && ($this->getCreated() + WebAuthn::CHALLENGE_TTL) < time();
+	}
+
+	/**
+	 * Get the credential for an active WebAuthn key.
+	 *
+	 * @return CredentialRecord for this key.
+	 */
+	public function getWebAuthnCredential() {
+		if (!$this->isWebAuthn() || !$this->isActive()) { throw new Exception('Key has no credential.'); }
+
+		return WebAuthn::credentialFromArray(json_decode($this->getInternalData(), true));
+	}
+
+	/**
+	 * Get the options for navigator.credentials.create() to register the
+	 * credential for a WebAuthn key that has not yet been verified.
+	 *
+	 * @param $user User that owns this key.
+	 * @return PublicKeyCredentialCreationOptions
+	 */
+	public function getWebAuthnRegistrationOptions($user) {
+		if (!$this->isWebAuthn() || $this->isActive()) { throw new Exception('Key is not waiting for registration.'); }
+
+		// Don't let the same authenticator be registered twice.
+		$existing = [];
+		$keys = TwoFactorKey::getSearch($this->getDB())->where('user_id', $user->getID())->where('active', 'true')->find();
+		foreach ($keys ?: [] as $key) {
+			if ($key->isWebAuthn()) { $existing[] = $key->getWebAuthnCredential(); }
+		}
+
+		return WebAuthn::getCreationOptions($this->getType(), $user, $this->getKey(), $existing);
+	}
+
+	/**
+	 * Verify the response to navigator.credentials.create() for a WebAuthn
+	 * key that has not yet been verified, and store the new credential.
+	 *
+	 * This does not activate or save the key.
+	 *
+	 * @param $user User that owns this key.
+	 * @param $response Response from the client (PublicKeyCredential as an
+	 *                  array, as given by toJSON())
+	 * @throws Throwable if the response is not valid.
+	 */
+	public function verifyWebAuthnRegistration($user, $response) {
+		if ($this->isExpiredWebAuthnRegistration()) { throw new Exception('Registration has expired.'); }
+
+		$options = $this->getWebAuthnRegistrationOptions($user);
+		$credential = WebAuthn::verifyRegistration($options, $response);
+
+		if ($this->getType() == 'passkey') {
+			// A passkey needs to be discoverable to be any use for logging
+			// in with. We can't verify this, but we can catch clients that
+			// tell us they have made one that isn't.
+			$rk = is_array($response) ? ($response['clientExtensionResults']['credProps']['rk'] ?? NULL) : NULL;
+			if ($rk === false) { throw new Exception('Credential is not discoverable.'); }
+		}
+
+		$this->setData('key', WebAuthn::hashCredentialId($credential->publicKeyCredentialId));
+		$this->setInternalData(json_encode(WebAuthn::credentialToArray($credential)));
+	}
+
+	/**
+	 * Verify the response to navigator.credentials.get() for this key.
+	 *
+	 * If valid, the key is updated and saved.
+	 *
+	 * @param $response Response from the client (PublicKeyCredential as an
+	 *                  array, as given by toJSON())
+	 * @param $challenge Challenge that was given to the client (base64url)
+	 * @param $requireUV Do we require the user to have been verified?
+	 * @throws Throwable if the response is not valid.
+	 */
+	public function verifyWebAuthnAssertion($response, $challenge, $requireUV) {
+		$options = WebAuthn::getRequestOptions($challenge, $requireUV);
+		$credential = WebAuthn::verifyAssertion($this->getWebAuthnCredential(), $options, $response, (string)$this->getUserID());
+
+		$this->setInternalData(json_encode(WebAuthn::credentialToArray($credential)));
+		$this->setLastUsed(time());
+		$this->save();
+	}
+
 	public static function getKeyTypes() {
 		$result = ['rfc6238' => [], 'plain' => []];
+
+		if (WebAuthn::isAvailable()) {
+			$result['webauthn'] = [];
+			$result['passkey'] = [];
+		}
 
 		if (self::canUseYubikey()) {
 			$result['yubikeyotp'] = [];
@@ -285,9 +398,13 @@ class TwoFactorKey extends DBObject {
 			$usable = false;
 		}
 
+		if ($this->isWebAuthn() && !WebAuthn::isAvailable()) {
+			$usable = false;
+		}
+
 		if ($usable && $user !== FALSE) {
 			// Can we use this type of key.
-			$usable = $usable && (($this->isPush() && $user->getPermission('2fa_push')) || $this->isCode());
+			$usable = $usable && (($this->isPush() && $user->getPermission('2fa_push')) || $this->isCode() || $this->isWebAuthn());
 
 			// Check that the user still has the right permissions for this
 			// key.
