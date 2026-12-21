@@ -720,6 +720,18 @@ ALTER TABLE `domains` ADD COLUMN `delegationstate` varchar(255) DEFAULT 'unknown
 MYSQLQUERY
 );
 
+			// ------------------------------------------------------------------------
+			// A WebAuthn credential can only be registered once, by anyone.
+			//
+			// Other key types only need to be unique per user, and a key that
+			// has not been verified yet holds its challenge not a credential.
+			// ------------------------------------------------------------------------
+			$dataChanges[54] = new DBChange(<<<MYSQLQUERY
+ALTER TABLE `twofactorkeys` ADD COLUMN `webauthnkey` VARCHAR(250) GENERATED ALWAYS AS (IF(`type` IN ('webauthn', 'passkey') AND `active` = 'true', `key`, NULL)) VIRTUAL;
+ALTER TABLE `twofactorkeys` ADD UNIQUE INDEX `twofactorkeys_webauthnkey` (`webauthnkey` ASC);
+MYSQLQUERY
+);
+
 			return $dataChanges;
 		}
 	}

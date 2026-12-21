@@ -328,7 +328,16 @@ class TwoFactorKey extends DBObject {
 			if ($rk === false) { throw new Exception('Credential is not discoverable.'); }
 		}
 
-		$this->setData('key', WebAuthn::hashCredentialId($credential->publicKeyCredentialId));
+		// A credential can only belong to one key, otherwise we can't tell
+		// who is logging in with it, and anyone who knows the ID of someone
+		// else's could get in the way of them using it.
+		$hash = WebAuthn::hashCredentialId($credential->publicKeyCredentialId);
+		$existing = TwoFactorKey::getSearch($this->getDB())->where('key', $hash)->where('active', 'true')->find();
+		foreach ($existing ?: [] as $key) {
+			if ($key->isWebAuthn()) { throw new Exception('Credential has already been registered.'); }
+		}
+
+		$this->setData('key', $hash);
 		$this->setInternalData(json_encode(WebAuthn::credentialToArray($credential)));
 	}
 
