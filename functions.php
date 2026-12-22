@@ -243,7 +243,13 @@
 
 	function getSystemRegisterEnabled() {
 		global $config;
-		return $config['register_enabled'];
+		// Registering gets you a password, which needs to be of some use.
+		return $config['register_enabled'] && getSystemLocalLoginEnabled();
+	}
+
+	function getSystemLocalLoginEnabled() {
+		global $config;
+		return $config['local_login_enabled'];
 	}
 
 	function getSystemRegisterManualVerify() {

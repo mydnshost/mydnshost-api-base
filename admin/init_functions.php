@@ -733,6 +733,40 @@ ALTER TABLE `twofactorkeys`
 MYSQLQUERY
 );
 
+			// ------------------------------------------------------------------------
+			// SSO Identities
+			//
+			// The subject is up to the provider, and is case-sensitive.
+			// ------------------------------------------------------------------------
+			$dataChanges[55] = new DBChange(<<<MYSQLQUERY
+CREATE TABLE `user_identities` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `user_id` int(11) NOT NULL,
+  `provider` VARCHAR(64) NOT NULL,
+  `subject` VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  `refresh_token` TEXT DEFAULT NULL,
+  `refresh_lifetime` int(11) NOT NULL DEFAULT 0,
+  `access_lifetime` int(11) NOT NULL DEFAULT 0,
+  `lastrefresh` int(11) NOT NULL DEFAULT 0,
+  `lastlogin` int(11) NOT NULL DEFAULT 0,
+  `created` int(11) NOT NULL DEFAULT 0,
+  `stale` ENUM('false', 'true') NOT NULL DEFAULT 'false',
+  PRIMARY KEY (`id`),
+  UNIQUE INDEX `user_identities_provider_subject` (`provider` ASC, `subject` ASC),
+  UNIQUE INDEX `user_identities_user_id` (`user_id` ASC),
+  CONSTRAINT `user_identities_user_id` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+MYSQLQUERY
+);
+
+			// ------------------------------------------------------------------------
+			// Domain access that is managed by an SSO provider.
+			// ------------------------------------------------------------------------
+			$dataChanges[56] = new DBChange(<<<MYSQLQUERY
+ALTER TABLE `domain_access` ADD COLUMN `managed_by` VARCHAR(64) DEFAULT NULL AFTER `level`;
+MYSQLQUERY
+);
+
 			return $dataChanges;
 		}
 	}

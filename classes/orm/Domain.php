@@ -25,6 +25,10 @@ class Domain extends DBObject {
 	protected $_soa = FALSE;
 	// Access levels for unknown objects.
 	protected $_access = [];
+	// SSO providers that are in charge of access levels.
+	protected $_accessManagedBy = [];
+	// Users whose access has been changed since we were loaded.
+	private $_accessChanged = [];
 
 	public function __construct($db) {
 		parent::__construct($db);
@@ -97,9 +101,23 @@ class Domain extends DBObject {
 		$level = strtolower($level);
 		if (in_array($level, ['none', 'read', 'write', 'admin', 'owner'])) {
 			$this->_access[$user] = $level;
+			$this->_accessManagedBy[$user] = NULL;
+			$this->_accessChanged[$user] = true;
 			$this->setChanged();
 		}
 		return $this;
+	}
+
+	/**
+	 * Which SSO provider gave a user their access to this domain?
+	 *
+	 * @param $user User, or ID of user.
+	 * @return ID of provider, or NULL if their access was given by hand.
+	 */
+	public function getAccessManagedBy($user) {
+		if ($user instanceof User) { $user = $user->getID(); }
+
+		return $this->_accessManagedBy[$user] ?? NULL;
 	}
 
 	public function getAccessUsers() {
@@ -108,7 +126,7 @@ class Domain extends DBObject {
 		$result = [];
 		foreach ($this->_access as $k => $v) {
 			if (isset($users[$k]) && $v != 'none') {
-				$result[$users[$k]->getEmail()] = ['access' => $v, 'avatar' => $users[$k]->getAvatar()];
+				$result[$users[$k]->getEmail()] = ['access' => $v, 'avatar' => $users[$k]->getAvatar(), 'managed_by' => $this->getAccessManagedBy($k)];
 			}
 		}
 
@@ -118,14 +136,18 @@ class Domain extends DBObject {
 	public function postSave($result) {
 		if ($result) {
 			// Persist access changes
-			$setQuery = 'INSERT INTO domain_access (`user_id`, `domain_id`, `level`) VALUES (:user, :domain, :level) ON DUPLICATE KEY UPDATE `level` = :level';
+			//
+			// Only the ones we made, so that we don't undo any that an SSO
+			// provider has made since we were loaded.
+			$setQuery = 'INSERT INTO domain_access (`user_id`, `domain_id`, `level`) VALUES (:user, :domain, :level) ON DUPLICATE KEY UPDATE `level` = :level, `managed_by` = NULL';
 			$setStatement = $this->getDB()->getPDO()->prepare($setQuery);
 
 			$removeQuery = 'DELETE FROM domain_access WHERE `user_id` = :user AND `domain_id` = :domain';
 			$removeStatement = $this->getDB()->getPDO()->prepare($removeQuery);
 
 			$params = [':domain' => $this->getID()];
-			foreach ($this->_access as $user => $access) {
+			foreach (array_keys($this->_accessChanged) as $user) {
+				$access = $this->_access[$user];
 				$params[':user'] = $user;
 				$params[':level'] = $access;
 				if ($access == 'none') {
@@ -135,12 +157,16 @@ class Domain extends DBObject {
 					$setStatement->execute($params);
 				}
 			}
+			$this->_accessChanged = [];
 		}
 	}
 
 	public function postLoad() {
 		// Get access levels;
-		$query = 'SELECT `user_id`,`level` FROM domain_access WHERE `domain_id` = :domain';
+		//
+		// This is used by things that can get updated before the api has had
+		// a chance to add `managed_by`, so don't rely on it existing.
+		$query = 'SELECT * FROM domain_access WHERE `domain_id` = :domain';
 		$params = [':domain' => $this->getID()];
 		$statement = $this->getDB()->getPDO()->prepare($query);
 		$statement->execute($params);
@@ -148,7 +174,9 @@ class Domain extends DBObject {
 
 		foreach ($result as $row) {
 			$this->setAccess($row['user_id'], $row['level']);
+			$this->_accessManagedBy[$row['user_id']] = $row['managed_by'] ?? NULL;
 		}
+		$this->_accessChanged = [];
 	}
 
 	public function toArray() {

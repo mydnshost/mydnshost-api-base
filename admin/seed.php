@@ -16,6 +16,7 @@
 	$pdo->exec('DROP TABLE IF EXISTS permissions;');
 	$pdo->exec('DROP TABLE IF EXISTS twofactorkeys;');
 	$pdo->exec('DROP TABLE IF EXISTS twofactordevices;');
+	$pdo->exec('DROP TABLE IF EXISTS user_identities;');
 	$pdo->exec('DROP TABLE IF EXISTS domainkeys;');
 	$pdo->exec('DROP TABLE IF EXISTS domainhooks;');
 	$pdo->exec('DROP TABLE IF EXISTS zonekeys;');

@@ -34,7 +34,14 @@ class User extends DBObject {
 	                                       'admin_managed_user',
 	                                       'manage_blocks',
 	                                       'system_audit_log',
+	                                       'prevent_sso_linking',
 	                                      ];
+
+    // Permission flags that say something about the account itself rather than
+    // what it can do, so are always set by hand and never by an SSO provider.
+	protected static $ACCOUNT_PERMISSIONS = ['admin_managed_user',
+	                                         'prevent_sso_linking',
+	                                        ];
 
     // Permissions that should not be disabled if the user has not accepted the
     // terms and conditions.
@@ -48,6 +55,9 @@ class User extends DBObject {
 
 	// Access counts for unknown objects.
 	protected $_accessCounts = [];
+
+	// SSO identity we are linked to, or NULL if we've not looked yet.
+	private $_identity = NULL;
 
 	public function __construct($db) {
 		parent::__construct($db);
@@ -105,9 +115,21 @@ class User extends DBObject {
 	}
 
 	public function checkPassword($password) {
+		// Linked users only log in with their SSO provider.
+		if ($this->isLinked()) { return FALSE; }
+
 		$testPass = $this->getData('password');
 
 		return bcrypt::check($password, $testPass);
+	}
+
+	/**
+	 * Set a password that nobody knows.
+	 *
+	 * This also ends any sessions that were logged in to with the old one.
+	 */
+	public function setRandomPassword() {
+		return $this->setPassword(bin2hex(random_bytes(32)));
 	}
 
 	public function getRawPassword() {
@@ -132,6 +154,45 @@ class User extends DBObject {
 
 	public function getAvatar() {
 		return $this->getData('avatar');
+	}
+
+	/**
+	 * Get the SSO identity that this user logs in with.
+	 *
+	 * @param $reload Look again, even if we already know.
+	 * @return UserIdentity, or FALSE if the user has a local login instead.
+	 */
+	public function getIdentity($reload = false) {
+		if (!$this->isKnown()) { return FALSE; }
+
+		if ($this->_identity === NULL || $reload) {
+			$this->_identity = UserIdentity::loadFromUser($this->getDB(), $this->getID());
+		}
+
+		return $this->_identity;
+	}
+
+	/**
+	 * Does this user log in with an SSO provider?
+	 *
+	 * If so then they have no usable password or 2FA keys.
+	 *
+	 * @return True if this user is linked to an SSO identity.
+	 */
+	public function isLinked() {
+		return $this->getIdentity() !== FALSE;
+	}
+
+	/**
+	 * Generate a code that can be used to set a new password. This needs to
+	 * be saved for it to be of any use.
+	 */
+	public function setPasswordResetCode() {
+		$time = time();
+		$uuid = md5(genUUID());
+		$code = trim(str_replace('/', '_', base64_encode(gzdeflate($time . '/' . $uuid . '/' . crc32($this->getRawPassword() . $uuid . $time)))), '=');
+
+		return $this->setVerifyCode($code);
 	}
 
 	public function isPendingPasswordReset() {
@@ -170,6 +231,8 @@ class User extends DBObject {
 		$value = parseBool($value);
 		if ($permission == 'all') {
 			foreach (User::$VALID_PERMISSIONS as $p) {
+				// This takes something away, so is never wanted here.
+				if ($value && $p == 'prevent_sso_linking') { continue; }
 				$this->setPermission($p, $value);
 			}
 			return $this;
@@ -207,6 +270,15 @@ class User extends DBObject {
 	 */
 	public static function getValidPermissions() {
 		return User::$VALID_PERMISSIONS;
+	}
+
+	/**
+	 * Get permission names that an SSO provider can be in charge of.
+	 *
+	 * @return Permission names.
+	 */
+	public static function getManageablePermissions() {
+		return array_values(array_diff(User::$VALID_PERMISSIONS, User::$ACCOUNT_PERMISSIONS));
 	}
 
 	/**
@@ -323,6 +395,65 @@ class User extends DBObject {
 	public function getDomainByName($name) {
 		$result = $this->getDomainSearch()->where('domain', do_idn_to_ascii($name))->find();
 		return ($result) ? $result[0] : FALSE;
+	}
+
+	/**
+	 * Make our access to domains match what an SSO provider says it should be.
+	 *
+	 * This will take over any access that was given by hand to the same
+	 * domains, but leaves any other domains alone.
+	 *
+	 * @param $provider ID of the provider.
+	 * @param $wanted Array of domain name => access level. Domains that we
+	 *                don't know about are ignored. A level of `none` means we
+	 *                must not have any access, however it was given.
+	 * @return Array of [domain ID, new level] for any access that changed.
+	 */
+	public function setManagedDomains($provider, $wanted) {
+		$pdo = $this->getDB()->getPDO();
+		$changes = [];
+
+		$statement = $pdo->prepare('SELECT `domain_id`, `level`, `managed_by` FROM domain_access WHERE `user_id` = :user');
+		$statement->execute([':user' => $this->getID()]);
+		$current = [];
+		foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) { $current[$row['domain_id']] = $row; }
+
+		$wantedIDs = [];
+		foreach (array_chunk(array_map('strval', array_keys($wanted)), 500) as $names) {
+			$statement = $pdo->prepare('SELECT `id`, `domain` FROM domains WHERE `domain` IN (' . implode(', ', array_fill(0, count($names), '?')) . ')');
+			$statement->execute($names);
+			foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) { $wantedIDs[$row['id']] = $wanted[strtolower($row['domain'])]; }
+		}
+
+		$setStatement = $pdo->prepare('INSERT INTO domain_access (`user_id`, `domain_id`, `level`, `managed_by`) VALUES (:user, :domain, :level, :provider) ON DUPLICATE KEY UPDATE `level` = VALUES(`level`), `managed_by` = VALUES(`managed_by`)');
+		foreach ($wantedIDs as $id => $level) {
+			if ($level == 'none') { continue; }
+			if (isset($current[$id]) && $current[$id]['level'] == $level && $current[$id]['managed_by'] === $provider) { continue; }
+
+			$setStatement->execute([':user' => $this->getID(), ':domain' => $id, ':level' => $level, ':provider' => $provider]);
+			if (!isset($current[$id]) || $current[$id]['level'] != $level) { $changes[] = [$id, $level]; }
+		}
+
+		$removeStatement = $pdo->prepare('DELETE FROM domain_access WHERE `user_id` = :user AND `domain_id` = :domain');
+		foreach ($current as $id => $row) {
+			$denied = isset($wantedIDs[$id]) && $wantedIDs[$id] == 'none';
+			$removed = $row['managed_by'] === $provider && !isset($wantedIDs[$id]);
+			if (!$denied && !$removed) { continue; }
+
+			$removeStatement->execute([':user' => $this->getID(), ':domain' => $id]);
+			$changes[] = [$id, 'none'];
+		}
+
+		return $changes;
+	}
+
+	/**
+	 * Keep any access to domains that was given by an SSO provider, but treat
+	 * it as if it had been given by hand from now on.
+	 */
+	public function clearManagedDomains() {
+		$statement = $this->getDB()->getPDO()->prepare('UPDATE domain_access SET `managed_by` = NULL WHERE `user_id` = :user');
+		$statement->execute([':user' => $this->getID()]);
 	}
 
 	/**

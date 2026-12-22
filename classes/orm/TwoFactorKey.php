@@ -430,7 +430,9 @@ class TwoFactorKey extends DBObject {
 	 *   - They are not one time, or they have not been used
 	 *   - expiry date is "0" or in the future
 	 *   - We have the required ability to validate
-	 *   - If a user is passed, also check that they have the appropriate permissions.
+	 *   - If a user is passed, also check that they have the appropriate
+	 *     permissions, and that they don't log in with SSO instead (which
+	 *     doesn't remove their keys, but does stop them being used).
 	 *
 	 * @return True if key is usable.
 	 */
@@ -459,6 +461,8 @@ class TwoFactorKey extends DBObject {
 		// and not a reason to let someone in without one.
 
 		if ($usable && $user !== FALSE) {
+			$usable = $usable && !$user->isLinked();
+
 			// Can we use this type of key.
 			$usable = $usable && (($this->isPush() && $user->getPermission('2fa_push')) || $this->isCode() || $this->isWebAuthn());
 

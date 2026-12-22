@@ -29,6 +29,10 @@ class DomainKeyUser extends User {
 	public function getDomainKey() {
 		return $this->domainkey;
 	}
+
+	public function getIdentity($reload = false) {
+		return FALSE;
+	}
 }
 
 class DomainKey extends DBObject {

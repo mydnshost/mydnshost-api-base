@@ -24,6 +24,73 @@
 	$config['register_permissions'] = explode(',', getEnvOrDefault('REGISTER_PERMISSIONS', 'domains_create'));
 	$config['register_require_terms'] = parseBool(getEnvOrDefault('REGISTER_REQUIRE_TERMS', 'true'));
 
+	// Allow users to log in with a password or passkey.
+	//
+	// If this is disabled then the only way to log in is with one of the SSO
+	// providers below. It also disables registration and password resets.
+	$config['local_login_enabled'] = parseBool(getEnvOrDefault('ALLOW_LOCAL_LOGIN', 'true'));
+
+	// SSO (OpenID Connect) providers
+	//
+	// This is an array of `id => settings`, and can be loaded from a json file.
+	// The ID is stored against users who are linked to the provider so can not
+	// be changed later (users linked to a provider that is not listed here are
+	// treated as suspended), and is also part of the redirect URI that the provider
+	// needs to allow: `<SSO_FRONTEND_URL>/sso/<id>/callback`
+	//
+	// Settings:
+	//   - name: Name to show to users.
+	//   - issuer: Issuer URL.
+	//   - client_id, client_secret (or client_secret_file)
+	//   - scopes: Scopes to ask for. The default is `openid profile email
+	//        offline_access`, and also `entitlements` if we are managing
+	//        anything or using require_entitlement. offline_access gets us a
+	//        refresh token, without one we can't tell when someone is no
+	//        longer allowed to log in. Anyone that we've not been able to
+	//        check for 7 days (because we have no refresh token for them, or
+	//        the provider isn't answering) is treated as no longer allowed
+	//        until they next log in or we manage to check again.
+	//   - require_email_verified: Ignore the user's email address unless the
+	//        provider says that it is verified. Set this to false to trust
+	//        the provider's email addresses regardless, which includes using
+	//        them to link existing users if `link` is auto. (Default: true)
+	//   - link: How can existing users be linked to this provider?
+	//        - auto: If the email address matches when they first log in with
+	//             it.
+	//        - manual: By the user, from their profile. This also works for
+	//             providers that are set to auto.
+	//        - none: They can't.
+	//        (Default: auto if require_email_verified is true, else none)
+	//   - allow_create: Create an account for anyone who logs in without
+	//        already having one. (Default: false)
+	//   - accept_terms: Users of this provider don't need to be asked to
+	//        accept our terms. (Default: false)
+	//   - manage_permissions: `all` if the provider is in charge of what
+	//        permissions users have, or `none`. (Default: none)
+	//   - manage_domains: Can the provider give users access to domains?
+	//        (Default: false)
+	//   - claim: Claim that contains a list of what the user should have.
+	//        (Default: entitlements)
+	//        - `<permission>`, eg `manage_domains`
+	//        - `domain:<domain>:<owner|admin|write|read|none>`
+	//   - require_entitlement: Only allow users that have this in `claim`, eg
+	//        `login`. Without it they can't log in, and if they lose it then
+	//        they are treated the same as if the provider had told us that
+	//        they can't log in any more, except that this ends by itself if
+	//        they get it back. (Default: not required)
+	//        This is needed for authentik to notice users who are removed from
+	//        the application, as it only checks that when they log in.
+	//   - refresh_interval: How often (seconds) to check that users who are
+	//        not logged in to the site are still allowed to be, if the provider
+	//        doesn't say how long its refresh tokens last. (Default: 86400)
+	//
+	// Also requires redis.
+	$config['sso_providers'] = json_decode(file_get_contents(getEnvOrDefault('SSO_PROVIDERS_FILE', '/dev/null')), true) ?: [];
+
+	// URL of the frontend as seen by users, which is where SSO providers will
+	// send them back to. Defaults to SITE_URL.
+	$config['sso_frontend_url'] = getEnvOrDefault('SSO_FRONTEND_URL', '');
+
 	// Configuration for YUBIKEY Authentication
 	$config['twofactor']['yubikey']['clientid'] = '12345';
 	$config['twofactor']['yubikey']['secret'] = 'FOOBAR=';
