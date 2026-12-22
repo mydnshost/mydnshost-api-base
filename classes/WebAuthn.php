@@ -35,7 +35,6 @@ class WebAuthn {
 	/** How long (seconds) a challenge is valid for. */
 	const CHALLENGE_TTL = 300;
 
-	private static $redis = NULL;
 	private static $serializer = NULL;
 	private static $attestationSupport = NULL;
 
@@ -47,7 +46,7 @@ class WebAuthn {
 	public static function isAvailable() {
 		global $config;
 
-		return !empty($config['redis']) && !empty($config['twofactor']['webauthn']['rpid']) && !empty($config['twofactor']['webauthn']['origins']);
+		return RedisHelper::isAvailable() && !empty($config['twofactor']['webauthn']['rpid']) && !empty($config['twofactor']['webauthn']['origins']);
 	}
 
 	public static function base64UrlEncode($data) {
@@ -282,24 +281,6 @@ class WebAuthn {
 		return $validator->check($credential, $publicKeyCredential->response, $options, self::getRPID(), $userHandle);
 	}
 
-	private static function getRedis() {
-		global $config;
-
-		if (self::$redis == NULL) {
-			if (empty($config['redis'])) { throw new Exception('WebAuthn requires redis.'); }
-
-			$redis = new Redis();
-			if (empty($config['redisPort'])) {
-				$redis->connect($config['redis']);
-			} else {
-				$redis->connect($config['redis'], $config['redisPort']);
-			}
-			self::$redis = $redis;
-		}
-
-		return self::$redis;
-	}
-
 	/**
 	 * Get the WebAuthn keys that a user can currently use.
 	 *
@@ -353,9 +334,7 @@ class WebAuthn {
 		         'requireUV' => (bool)$requireUV,
 		        ];
 
-		if (!self::getRedis()->setex('webauthn:challenge:' . $challengeId, self::CHALLENGE_TTL, json_encode($data))) {
-			throw new Exception('Unable to store challenge.');
-		}
+		RedisHelper::store('webauthn:challenge:' . $challengeId, $data, self::CHALLENGE_TTL);
 
 		$options = self::optionsToArray(self::getRequestOptions($challenge, $requireUV, $credentials));
 		$options['challengeId'] = $challengeId;
@@ -374,12 +353,8 @@ class WebAuthn {
 	private static function consumeChallenge($challengeId, $purpose) {
 		if (!is_string($challengeId) || !preg_match('/^[0-9a-f-]{35}$/', $challengeId)) { return FALSE; }
 
-		// Get and delete atomically so that a challenge can only be used once.
-		$result = self::getRedis()->multi()->get('webauthn:challenge:' . $challengeId)->del('webauthn:challenge:' . $challengeId)->exec();
-		if (!is_array($result) || empty($result[0])) { return FALSE; }
-
-		$data = json_decode($result[0], true);
-		if (!is_array($data) || !isset($data['purpose']) || $data['purpose'] !== $purpose) { return FALSE; }
+		$data = RedisHelper::consume('webauthn:challenge:' . $challengeId);
+		if ($data === FALSE || !isset($data['purpose']) || $data['purpose'] !== $purpose) { return FALSE; }
 
 		return $data;
 	}
